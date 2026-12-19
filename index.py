@@ -8,6 +8,7 @@ import json
 import os
 import sys
 from http.server import BaseHTTPRequestHandler
+from urllib.parse import urlsplit
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
 
@@ -19,6 +20,21 @@ _app = guild.create_app()
 
 
 async def _dispatch(method: str, path_qs: str):
+    # root page: show available endpoints
+    if urlsplit(path_qs).path in ('', '/'):
+        body = json.dumps({
+            'ok': True,
+            'app': 'GUILD API',
+            'endpoints': {
+                'join': '/guild?id=<guild_id>&region=BD&jwt-token=<jwt>',
+                'leave': '/guild/leave?id=<guild_id>&region=BD&jwt-token=<jwt>',
+                'bio': '/update?bio=<text>&token=<jwt>',
+                'gallery': '/profile?item_id=<ids>&token=<jwt>',
+                'health': '/api/health',
+            },
+        }).encode()
+        return 200, 'application/json', body
+
     request = make_mocked_request(method, path_qs, app=_app)
     match_info = await _app.router.resolve(request)
 
