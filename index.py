@@ -8,7 +8,7 @@ import json
 import os
 import sys
 from http.server import BaseHTTPRequestHandler
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
 
@@ -17,6 +17,21 @@ from aiohttp.test_utils import make_mocked_request
 import guild
 
 _app = guild.create_app()
+
+
+def _original_path(raw: str) -> str:
+    """vercel.json rewrite sends the real path as ?__path=...; rebuild the original URL."""
+    parts = urlsplit(raw)
+    path = None
+    rest = []
+    for k, v in parse_qsl(parts.query, keep_blank_values=True):
+        if k == '__path' and path is None:
+            path = '/' + v.lstrip('/')
+        else:
+            rest.append((k, v))
+    if path is None:
+        path = parts.path or '/'
+    return path + ('?' + urlencode(rest) if rest else '')
 
 
 async def _dispatch(method: str, path_qs: str):
@@ -40,7 +55,11 @@ async def _dispatch(method: str, path_qs: str):
 
     if match_info.http_exception is not None:
         exc = match_info.http_exception
-        body = json.dumps({'ok': False, 'error': exc.reason or 'Not found'}).encode()
+        body = json.dumps({
+            'ok': False,
+            'error': exc.reason or 'Not found',
+            'path_seen': urlsplit(path_qs).path,
+        }).encode()
         return exc.status, 'application/json', body
 
     request._match_info = match_info
@@ -52,7 +71,7 @@ async def _dispatch(method: str, path_qs: str):
 class handler(BaseHTTPRequestHandler):
     def _run(self, method: str):
         try:
-            status, ctype, body = asyncio.run(_dispatch(method, self.path))
+            status, ctype, body = asyncio.run(_dispatch(method, _original_path(self.path)))
         except Exception as e:
             status, ctype = 500, 'application/json'
             body = json.dumps({'ok': False, 'error': f'{type(e).__name__}: {e}'}).encode()
