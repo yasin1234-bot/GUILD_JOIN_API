@@ -1,0 +1,54 @@
+# =============================================================================
+#  api/index.py  -  Vercel entry point for guild.py
+#  guild.py এর সব রুট (/guild, /guild/leave, /update, /profile, /api/health)
+#  এখানে অটো কাজ করবে, guild.py তে কোনো পরিবর্তন লাগবে না।
+# =============================================================================
+import asyncio
+import json
+import os
+import sys
+from http.server import BaseHTTPRequestHandler
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
+
+from aiohttp.test_utils import make_mocked_request
+
+import guild
+
+_app = guild.create_app()
+
+
+async def _dispatch(method: str, path_qs: str):
+    request = make_mocked_request(method, path_qs, app=_app)
+    match_info = await _app.router.resolve(request)
+
+    if match_info.http_exception is not None:
+        exc = match_info.http_exception
+        body = json.dumps({'ok': False, 'error': exc.reason or 'Not found'}).encode()
+        return exc.status, 'application/json', body
+
+    request._match_info = match_info
+    response = await match_info.handler(request)
+    body = response.body if isinstance(response.body, (bytes, bytearray)) else b''
+    return response.status, response.content_type, bytes(body)
+
+
+class handler(BaseHTTPRequestHandler):
+    def _run(self, method: str):
+        try:
+            status, ctype, body = asyncio.run(_dispatch(method, self.path))
+        except Exception as e:
+            status, ctype = 500, 'application/json'
+            body = json.dumps({'ok': False, 'error': f'{type(e).__name__}: {e}'}).encode()
+
+        self.send_response(status)
+        self.send_header('Content-Type', ctype)
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        self._run('GET')
+
+    def do_POST(self):
+        self._run('POST')
