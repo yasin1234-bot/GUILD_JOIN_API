@@ -191,6 +191,265 @@ async def leave_clan(
 
 
 # ---------------------------------------------------------------------------
+# Guild name lookup  (join / leave এর রেসপন্সে গিল্ডের নাম দেখানোর জন্য)
+#   প্লেয়ারের UID দিয়ে গেম সার্ভার থেকে প্লেয়ার ইনফো (/GetPlayerPersonalShow) আনে,
+#   তারপর ইনফোর ভেতরে গিল্ড আইডি মিলিয়ে গিল্ডের নাম বের করে।
+#   UID: লিভের সময় নিজের account_id (JWT থেকে), জয়েনের সময় চাইলে &uid=<মেম্বারের UID> দেওয়া যায়।
+#   শেষ চেষ্টা হিসেবে /GetClanInfoByClanID থেকে গিল্ড আইডি দিয়ে নাম আনে।
+# ---------------------------------------------------------------------------
+def _pb_read_varint(data: bytes, pos: int):
+    result = 0
+    shift = 0
+    while True:
+        b = data[pos]
+        pos += 1
+        result |= (b & 0x7F) << shift
+        if not b & 0x80:
+            return result, pos
+        shift += 7
+
+
+def _pb_parse(data: bytes):
+    """Schema ছাড়া protobuf parse। valid না হলে None।"""
+    pos, out = 0, []
+    try:
+        while pos < len(data):
+            tag, pos = _pb_read_varint(data, pos)
+            field, wire = tag >> 3, tag & 7
+            if field == 0:
+                return None
+            if wire == 0:
+                val, pos = _pb_read_varint(data, pos)
+            elif wire == 2:
+                ln, pos = _pb_read_varint(data, pos)
+                val = data[pos:pos + ln]
+                if len(val) != ln:
+                    return None
+                pos += ln
+            elif wire == 1:
+                val = data[pos:pos + 8]
+                pos += 8
+            elif wire == 5:
+                val = data[pos:pos + 4]
+                pos += 4
+            else:
+                return None
+            out.append((field, wire, val))
+    except IndexError:
+        return None
+    return out
+
+
+def _find_guild_name(data: bytes, clan_id: int, depth: int = 0) -> Optional[str]:
+    """গিল্ড আইডি (ফিল্ড ১) মিলিয়ে নাম (ফিল্ড ২) খোঁজে, ফিল্ড নম্বরের ওপর নির্ভর করে না।"""
+    fields = _pb_parse(data)
+    if not fields or depth > 6:
+        return None
+    ids = [v for f, w, v in fields if f == 1 and w == 0]
+    names = [v for f, w, v in fields if f == 2 and w == 2]
+    if clan_id in ids and names:
+        try:
+            name = names[0].decode('utf-8')
+            if name and not any(ord(c) < 32 for c in name):
+                return name
+        except UnicodeDecodeError:
+            pass
+    for f, w, v in fields:
+        if w == 2 and len(v) > 2:
+            found = _find_guild_name(v, clan_id, depth + 1)
+            if found:
+                return found
+    return None
+
+
+def _find_guild(data: bytes, clan_id: int, depth: int = 0) -> Optional[dict]:
+    """গিল্ড আইডি মিলিয়ে নাম (ফিল্ড ২) আর লিডারের UID (ফিল্ড ৩) খোঁজে।"""
+    fields = _pb_parse(data)
+    if not fields or depth > 6:
+        return None
+    ids = [v for f, w, v in fields if f == 1 and w == 0]
+    names = [v for f, w, v in fields if f == 2 and w == 2]
+    if clan_id in ids and names:
+        try:
+            name = names[0].decode('utf-8')
+            if name and not any(ord(c) < 32 for c in name):
+                leader = next((v for f, w, v in fields if f == 3 and w == 0), None)
+                ints = [(f, v) for f, w, v in fields if w == 0 and f != 1]
+                summary = []
+                for f, w, v in fields:
+                    if w == 0:
+                        summary.append((f, v))
+                    elif w == 2:
+                        try:
+                            text = v.decode('utf-8')
+                            ok_text = bool(text) and not any(ord(c) < 32 for c in text)
+                        except UnicodeDecodeError:
+                            ok_text = False
+                        summary.append((f, text[:30] if ok_text else f'<{len(v)} bytes>'))
+                return {'name': name, 'leader_uid': leader, 'ints': ints, 'summary': summary}
+        except UnicodeDecodeError:
+            pass
+    for f, w, v in fields:
+        if w == 2 and len(v) > 2:
+            found = _find_guild(v, clan_id, depth + 1)
+            if found:
+                return found
+    return None
+
+
+def _find_nickname(data: bytes, uid: int, depth: int = 0) -> Optional[str]:
+    """UID (ফিল্ড ১) মিলিয়ে নিকনেম (ফিল্ড ৩) খোঁজে।"""
+    fields = _pb_parse(data)
+    if not fields or depth > 6:
+        return None
+    ids = [v for f, w, v in fields if f == 1 and w == 0]
+    nicks = [v for f, w, v in fields if f == 3 and w == 2]
+    if uid in ids and nicks:
+        try:
+            nick = nicks[0].decode('utf-8')
+            if nick and not any(ord(c) < 32 for c in nick):
+                return nick
+        except UnicodeDecodeError:
+            pass
+    for f, w, v in fields:
+        if w == 2 and len(v) > 2:
+            found = _find_nickname(v, uid, depth + 1)
+            if found:
+                return found
+    return None
+
+
+def _uid_from_jwt(jwt_token: str) -> Optional[int]:
+    try:
+        return int(decode_jwt_claims(jwt_token).get('account_id'))
+    except Exception:
+        return None
+
+
+async def _game_post(jwt_token: str, base: str, path: str, plain: bytes) -> Optional[bytes]:
+    part = base.replace('https://', '').replace('http://', '').split('/')[0]
+    combos = [
+        (AES_KEY, AES_IV, 'OB56'),
+        (AES_KEY, AES_IV, 'OB55'),
+        (BIO_AES_KEY, BIO_AES_IV, 'OB55'),
+    ]
+    try:
+        tcpconnector = aiohttp.TCPConnector(family=socket.AF_INET, ssl=False)
+        async with aiohttp.ClientSession(
+            connector=tcpconnector,
+            timeout=aiohttp.ClientTimeout(total=8),
+        ) as clientsession:
+            for key, iv, version in combos:
+                encrypted = AES.new(key, AES.MODE_CBC, iv).encrypt(pad(plain, AES.block_size))
+                headers = {
+                    'Authorization': f'Bearer {jwt_token}',
+                    'X-Unity-Version': '2018.4.12f1',
+                    'X-GA': 'v1 1',
+                    'X-GA-SV': str(int(time.time())),
+                    'ReleaseVersion': version,
+                    'Content-Type': 'application/x-www-form-urlencoded',
+                    'User-Agent': 'UnityPlayer/2018.4.12f1 (UnityWebRequest/1.0, libcurl/8.5.0-DEV)',
+                    'Host': part,
+                    'Accept': '*/*',
+                    'Accept-Encoding': 'deflate, gzip',
+                }
+                async with clientsession.post(base + path, headers=headers, data=encrypted) as resp:
+                    if resp.status == 200:
+                        return await resp.read()
+    except Exception as e:
+        print(f'[GUILD-NAME] {type(e).__name__}: {e} -> {path}')
+    return None
+
+
+async def get_guild_info(
+    jwt_token: str,
+    clan_id: str,
+    region: str = 'BD',
+    server_url: Optional[str] = None,
+    uid: Optional[str] = None,
+) -> dict:
+    """{'name', 'leader_uid', 'leader_nickname'} রিটার্ন করে, না পেলে খালি dict (exception দেয় না)।"""
+    try:
+        cid = int(clan_id)
+    except (TypeError, ValueError):
+        return {}
+
+    try:
+        region = str(region or 'BD').upper()
+        base = _normalize_server_url(
+            server_url or (BIO_REGION_URLS.get(region) if region not in ('BD', 'IND') else None),
+            region,
+        )
+
+        # 1) প্লেয়ার UID দিয়ে ইনফো: দেওয়া uid আগে, তারপর নিজের account_id
+        uids = []
+        for candidate in (uid, _uid_from_jwt(jwt_token)):
+            try:
+                value = int(candidate)
+            except (TypeError, ValueError):
+                continue
+            if value not in uids:
+                uids.append(value)
+
+        guild = None
+        source = None
+        for value in uids:
+            plain = encode_varint(8) + encode_varint(value) + encode_varint(16) + encode_varint(1)
+            data = await _game_post(jwt_token, base, '/GetPlayerPersonalShow', plain)
+            guild = _find_guild(data, cid) if data else None
+            if guild:
+                source = data
+                break
+
+        # 2) শেষ চেষ্টা: গিল্ড আইডি দিয়ে সরাসরি গিল্ড ইনফো
+        if not guild:
+            plain = encode_varint(8) + encode_varint(cid) + encode_varint(16) + encode_varint(1)
+            data = await _game_post(jwt_token, base, '/GetClanInfoByClanID', plain)
+            guild = _find_guild(data, cid) if data else None
+            source = data
+        if not guild:
+            return {}
+
+        info = {'name': guild['name']}
+
+        # 3) লিডারের নিকনেম
+        #    লিডারের UID কোন ফিল্ডে আছে নিশ্চিত না, তাই ফিল্ড ৩ আগে, তারপর গিল্ডের বড় সংখ্যার ফিল্ডগুলো চেষ্টা করে।
+        #    যে UID-র নিকনেম পাওয়া যায় সেটাই লিডার।
+        print(f"[GUILD-DEBUG] guild fields: {guild.get('summary')}")
+        candidates = []
+        if guild.get('leader_uid'):
+            candidates.append(guild['leader_uid'])
+        for _f, value in guild.get('ints', []):
+            if value > 10_000_000 and value != cid and value not in candidates:
+                candidates.append(value)
+
+        for cand in candidates[:3]:
+            nick = _find_nickname(source, cand) if source else None
+            how = 'same response'
+            if not nick:
+                how = 'separate lookup'
+                plain = encode_varint(8) + encode_varint(cand) + encode_varint(16) + encode_varint(1)
+                data = await _game_post(jwt_token, base, '/GetPlayerPersonalShow', plain)
+                nick = _find_nickname(data, cand) if data else None
+            print(f'[GUILD-DEBUG] leader candidate {cand}: nickname={nick!r} ({how})')
+            if nick:
+                info['leader_uid'] = cand
+                info['leader_nickname'] = nick
+                break
+        return info
+    except Exception as e:
+        print(f'[GUILD-NAME] {type(e).__name__}: {e}')
+    return {}
+
+
+def _guild_label(clan_id: str, info: dict) -> str:
+    label = f"{info['name']} ({clan_id})" if info.get('name') else str(clan_id)
+    if info.get('leader_nickname'):
+        label += f" | Leader: {info['leader_nickname']}"
+    return label
+
+
+# ---------------------------------------------------------------------------
 # GET /guild?id=...&region=...&jwt-token=...
 # ---------------------------------------------------------------------------
 async def api_guild_join_get(request: aiohttp.web.Request):
@@ -214,10 +473,14 @@ async def api_guild_join_get(request: aiohttp.web.Request):
         release_version=release_version,
     )
     if ok:
+        info = await get_guild_info(jwt_token, clan_id, region, server_url, q.get('uid'))
         return aiohttp.web.json_response({
             'ok': True,
-            'message': f'Join request sent for guild {clan_id}',
+            'message': 'Join request sent successful',
             'clan_id': clan_id,
+            'guild_name': info.get('name'),
+            'guild_leader': info.get('leader_nickname'),
+            'guild_leader_uid': info.get('leader_uid'),
             'region': region,
         })
     return aiohttp.web.json_response({'ok': False, 'error': err}, status=502)
@@ -239,6 +502,8 @@ async def api_guild_leave_get(request: aiohttp.web.Request):
     if not clan_id:
         return aiohttp.web.json_response({'ok': False, 'error': 'id (clan/guild id) required'}, status=400)
 
+    info = await get_guild_info(jwt_token, clan_id, region, server_url, q.get('uid'))
+
     ok, err = await leave_clan(
         jwt_token=jwt_token,
         clan_id=clan_id,
@@ -249,8 +514,11 @@ async def api_guild_leave_get(request: aiohttp.web.Request):
     if ok:
         return aiohttp.web.json_response({
             'ok': True,
-            'message': f'Leave request sent for guild {clan_id}',
+            'message': 'Leave request sent successful',
             'clan_id': clan_id,
+            'guild_name': info.get('name'),
+            'guild_leader': info.get('leader_nickname'),
+            'guild_leader_uid': info.get('leader_uid'),
             'region': region,
         })
     return aiohttp.web.json_response({'ok': False, 'error': err}, status=502)
@@ -430,6 +698,36 @@ async def update_bio(
 
 
 # ---------------------------------------------------------------------------
+# Account nickname  (JWT তে nickname না থাকলে গেম সার্ভার থেকে নিজের UID দিয়ে আনে)
+# ---------------------------------------------------------------------------
+async def get_account_nickname(
+    jwt_token: str,
+    uid: Optional[int],
+    region: Optional[str] = None,
+    server_url: Optional[str] = None,
+) -> Optional[str]:
+    if not uid:
+        return None
+    try:
+        region = str(region or detect_region_from_jwt(jwt_token) or 'BD').upper()
+        base = _normalize_server_url(
+            server_url or (BIO_REGION_URLS.get(region) if region not in ('BD', 'IND') else None),
+            region,
+        )
+        plain = encode_varint(8) + encode_varint(uid) + encode_varint(16) + encode_varint(1)
+        data = await _game_post(jwt_token, base, '/GetPlayerPersonalShow', plain)
+        nick = _find_nickname(data, uid) if data else None
+        if not nick:
+            print(f'[NICKNAME] uid {uid}: nickname পাওয়া যায়নি (response: {"আছে" if data else "নেই"})')
+            if data:
+                print(f'[NICKNAME] top-level fields: {[(f, w) for f, w, _v in (_pb_parse(data) or [])]}')
+        return nick
+    except Exception as e:
+        print(f'[NICKNAME] {type(e).__name__}: {e}')
+    return None
+
+
+# ---------------------------------------------------------------------------
 # GET /update?bio=...&token=...
 # ---------------------------------------------------------------------------
 async def api_bio_update_get(request: aiohttp.web.Request):
@@ -454,6 +752,10 @@ async def api_bio_update_get(request: aiohttp.web.Request):
     if exp and int(exp) < int(time.time()):
         return aiohttp.web.json_response({'ok': False, 'error': 'JWT has expired'}, status=401)
 
+    uid = _uid_from_jwt(token)
+    # JWT এর nickname ক্লেইম এনকোড করা থাকে (পড়া যায় না), তাই গেম সার্ভার থেকে আসল নিকনেম আনা হয়
+    nickname = await get_account_nickname(token, uid, q.get('region'), q.get('server_url'))
+
     try:
         result = await update_bio(
             token,
@@ -471,6 +773,8 @@ async def api_bio_update_get(request: aiohttp.web.Request):
         return aiohttp.web.json_response({
             'ok': True,
             'message': 'Bio updated successfully',
+            'nickname': nickname,
+            'uid': uid,
             'bio': bio,
             'region': result['region'],
             'endpoint': result['url'],
@@ -487,6 +791,8 @@ async def api_bio_update_get(request: aiohttp.web.Request):
     return aiohttp.web.json_response({
         'ok': False,
         'error': result.get('error') or f"HTTP {result.get('status_code')}",
+        'nickname': nickname,
+        'uid': uid,
         'last_region': result.get('region'),
         'last_endpoint': result.get('url'),
         'status_code': result.get('status_code'),
@@ -646,6 +952,9 @@ async def api_gallery_get(request: aiohttp.web.Request):
             'message': "Invalid 'item_id' - must be numeric ID(s) separated by space or comma.",
         }, status=400)
 
+    uid = _uid_from_jwt(token)
+    nickname = await get_account_nickname(token, uid, q.get('region'), q.get('server_url'))
+
     try:
         result = await update_gallery(
             token,
@@ -663,6 +972,8 @@ async def api_gallery_get(request: aiohttp.web.Request):
         return aiohttp.web.json_response({
             'status': 'success',
             'message': 'Gallery updated successfully!',
+            'nickname': nickname,
+            'uid': uid,
             'region': result['region'],
             'items_count': len(items),
             'items': items,
@@ -677,6 +988,8 @@ async def api_gallery_get(request: aiohttp.web.Request):
     return aiohttp.web.json_response({
         'status': 'error',
         'message': result.get('error') or 'Failed to update gallery.',
+        'nickname': nickname,
+        'uid': uid,
         'region': result.get('region'),
         'endpoint': result.get('url'),
         'http_status': result.get('status_code'),
